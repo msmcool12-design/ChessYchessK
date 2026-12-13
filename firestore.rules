@@ -1,0 +1,208 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function statsOk(o, n) {
+      let dw = n.wins - o.wins;
+      let dl = n.losses - o.losses;
+      let dd = n.draws - o.draws;
+      return dw >= 0 && dl >= 0 && dd >= 0 && dw + dl + dd <= 1
+        && n.games == o.games + dw + dl + dd
+        && ((dw == 1 && n.streak == o.streak + 1)
+         || (dl == 1 && n.streak == 0)
+         || (dd == 1 && n.streak == o.streak)
+         || (dw + dl + dd == 0 && n.streak == o.streak))
+        && ((n.streak <= o.bestStreak && n.bestStreak == o.bestStreak)
+         || (n.streak > o.bestStreak && n.bestStreak == n.streak));
+    }
+
+    function isBoss() {
+      return request.auth != null
+        && exists(/databases/$(database)/documents/roles/$(request.auth.uid))
+        && get(/databases/$(database)/documents/roles/$(request.auth.uid)).data.role == 'boss';
+    }
+
+    function isStaff() {
+      return request.auth != null
+        && exists(/databases/$(database)/documents/roles/$(request.auth.uid))
+        && get(/databases/$(database)/documents/roles/$(request.auth.uid)).data.role in ['boss','admin'];
+    }
+
+    // One document per username, so two people can't claim the same name.
+    match /usernames/{name} {
+      allow read: if true;
+      allow create: if request.auth != null
+        && name.matches('^[a-z0-9_]{3,16}$')
+        && request.resource.data.keys().hasOnly(['uid'])
+        && request.resource.data.uid == request.auth.uid;
+    }
+
+    // Public profile + stats. No email is ever stored here.
+    match /users/{uid} {
+      allow read: if true;
+
+      allow create: if request.auth != null && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['name','pfp','wins','losses','draws','streak','bestStreak','games','created'])
+        && request.resource.data.name.matches('^[a-z0-9_]{3,16}$')
+        && getAfter(/databases/$(database)/documents/usernames/$(request.resource.data.name)).data.uid == uid
+        && request.resource.data.pfp == ''
+        && request.resource.data.wins == 0 && request.resource.data.losses == 0
+        && request.resource.data.draws == 0 && request.resource.data.streak == 0
+        && request.resource.data.bestStreak == 0 && request.resource.data.games == 0;
+
+      allow update: if request.auth != null && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['name','pfp','wins','losses','draws','streak','bestStreak','games','created'])
+        && request.resource.data.name == resource.data.name
+        && request.resource.data.created == resource.data.created
+        && request.resource.data.pfp is string
+        && request.resource.data.pfp.size() < 30000
+        && (request.resource.data.pfp == '' || request.resource.data.pfp.matches('^data:image/jpeg;base64,[A-Za-z0-9+/=]+$'))
+        && statsOk(resource.data, request.resource.data);
+
+      // The Boss can reset a player's stats (name, picture and join date stay the same).
+      allow update: if isBoss()
+        && request.resource.data.keys().hasOnly(['name','pfp','wins','losses','draws','streak','bestStreak','games','created'])
+        && request.resource.data.name == resource.data.name
+        && request.resource.data.created == resource.data.created
+        && request.resource.data.pfp == resource.data.pfp;
+    }
+
+    // Titles. The Boss document is created BY HAND in the Firebase console, so it can't be faked from the game.
+    // The Boss can then give out Admin titles from the in-game Admin panel.
+    match /roles/{uid} {
+      allow read: if true;
+      allow create: if isBoss()
+        && request.resource.data.keys().hasOnly(['role'])
+        && request.resource.data.role == 'admin';
+      allow delete: if isBoss() && resource.data.role == 'admin';
+    }
+
+    // Friend requests. Document id is  RECEIVERUID_SENDERUID
+    match /requests/{rid} {
+      allow get: if request.auth != null
+        && (rid.matches(request.auth.uid + '_.*') || rid.matches('.*_' + request.auth.uid));
+      allow list: if request.auth != null
+        && (resource.data.to == request.auth.uid || resource.data.from == request.auth.uid);
+      allow create: if request.auth != null
+        && request.resource.data.keys().hasOnly(['from','to','fromName','created'])
+        && request.resource.data.from == request.auth.uid
+        && request.resource.data.to != request.auth.uid
+        && rid == request.resource.data.to + '_' + request.auth.uid
+        && exists(/databases/$(database)/documents/users/$(request.resource.data.to));
+      allow delete: if request.auth != null
+        && (resource.data.from == request.auth.uid || resource.data.to == request.auth.uid);
+    }
+
+    // Friendships. Only possible if the other person sent you a request first.
+    match /friendships/{fid} {
+      allow get, list: if request.auth != null && request.auth.uid in resource.data.users;
+      allow create: if request.auth != null
+        && request.resource.data.keys().hasOnly(['users'])
+        && request.resource.data.users.size() == 2
+        && request.resource.data.users[0] < request.resource.data.users[1]
+        && fid == request.resource.data.users[0] + '_' + request.resource.data.users[1]
+        && request.auth.uid in request.resource.data.users
+        && (exists(/databases/$(database)/documents/requests/$(request.auth.uid + '_' + request.resource.data.users[0]))
+         || exists(/databases/$(database)/documents/requests/$(request.auth.uid + '_' + request.resource.data.users[1])));
+      allow delete: if request.auth != null && request.auth.uid in resource.data.users;
+    }
+
+    // Emoji chat that only the Boss and Admins can read or write.
+    match /staffChat/{mid} {
+      allow read: if isStaff();
+      allow create: if isStaff()
+        && request.resource.data.keys().hasOnly(['uid','name','text','ts'])
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.name.matches('^[a-z0-9_]{3,16}$')
+        && request.resource.data.text is string
+        && request.resource.data.text.size() >= 1 && request.resource.data.text.size() <= 40
+        && request.resource.data.ts == request.time;
+      allow delete: if isBoss();
+    }
+
+    // Custom titles. Only the Boss can hand them out.
+    match /titles/{uid} {
+      allow read: if true;
+      allow create, update: if isBoss()
+        && request.resource.data.keys().hasOnly(['text','color'])
+        && request.resource.data.text is string
+        && request.resource.data.text.size() >= 1 && request.resource.data.text.size() <= 20
+        && request.resource.data.color.matches('^#[0-9a-fA-F]{6}$');
+      allow delete: if isBoss();
+    }
+
+    // Site-wide announcement banner. Only the Boss can post it.
+    match /site/{doc} {
+      allow read: if true;
+      allow create, update: if isBoss() && doc == 'announcement'
+        && request.resource.data.keys().hasOnly(['text','ts'])
+        && request.resource.data.text is string
+        && request.resource.data.text.size() <= 140;
+      allow delete: if isBoss() && doc == 'announcement';
+    }
+
+    // Waiting list for "random player" games. One document per waiting host, named after their account.
+    match /queue/{uid} {
+      allow read: if request.auth != null;
+      allow create: if request.auth != null && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['uid','code','v','taken','ts'])
+        && request.resource.data.uid == uid
+        && request.resource.data.code.matches('^[a-z0-9]{5}$')
+        && request.resource.data.v in ['std','960','k']
+        && request.resource.data.taken == false
+        && request.resource.data.ts == request.time;
+      // The owner can refresh or reset their own entry. Anyone signed in can claim a free one.
+      allow update: if request.auth != null
+        && ((request.auth.uid == uid
+              && request.resource.data.keys().hasOnly(['uid','code','v','taken','ts','by'])
+              && request.resource.data.uid == resource.data.uid
+              && request.resource.data.code == resource.data.code)
+         || (resource.data.taken == false
+              && request.resource.data.taken == true
+              && request.resource.data.by == request.auth.uid
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['taken','by'])));
+      allow delete: if request.auth != null && request.auth.uid == uid;
+    }
+
+    // Lets online players prove who they are to each other (so titles can't be faked).
+    match /sessions/{code} {
+      allow read: if true;
+      allow create: if request.auth != null
+        && request.resource.data.keys().hasOnly(['host'])
+        && request.resource.data.host == request.auth.uid;
+      // The Boss writes one of these to prove who they are when they spectate.
+      match /spectators/{uid} {
+        allow read: if true;
+        allow create: if request.auth != null && request.auth.uid == uid
+          && request.resource.data.keys().hasOnly(['ok']);
+      }
+      match /guests/{uid} {
+        allow read: if true;
+        allow create: if request.auth != null && request.auth.uid == uid
+          && request.resource.data.keys().hasOnly(['ok']);
+      }
+    }
+
+    // Live games list. Only the Boss can read it. The host of a game writes and removes its own entry.
+    match /live/{code} {
+      allow read: if isBoss();
+      allow create: if request.auth != null
+        && code.matches('^[a-z0-9]{5}$')
+        && request.resource.data.keys().hasOnly(['code','host','names','v','ts'])
+        && request.resource.data.code == code
+        && request.resource.data.host == request.auth.uid
+        && request.resource.data.names.size() <= 2
+        && request.resource.data.v in ['std','960','k']
+        && request.resource.data.ts == request.time;
+      allow update: if request.auth != null
+        && resource.data.host == request.auth.uid
+        && request.resource.data.keys().hasOnly(['code','host','names','v','ts'])
+        && request.resource.data.code == code
+        && request.resource.data.host == request.auth.uid
+        && request.resource.data.names.size() <= 2
+        && request.resource.data.v in ['std','960','k']
+        && request.resource.data.ts == request.time;
+      allow delete: if request.auth != null && resource.data.host == request.auth.uid;
+    }
+  }
+}
